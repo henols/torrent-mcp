@@ -1,5 +1,6 @@
 """FastMCP server setup and tool registration."""
 
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -7,6 +8,7 @@ from typing import Any, Literal
 import httpx
 import structlog
 from fastmcp import Context, FastMCP
+from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
 from torrent_mcp.clients import TorrentClient
 from torrent_mcp.clients.prowlarr import ProwlarrClient
@@ -87,7 +89,23 @@ async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
         log.info("server shutting down")
 
 
-mcp = FastMCP("torrent-mcp", lifespan=lifespan)
+def _auth() -> StaticTokenVerifier | None:
+    """Bearer-token check from MCP_AUTH_TOKENS (comma-separated), or None.
+
+    Read from the environment at import time, because FastMCP needs the
+    verifier when the server object is created. Without tokens the server
+    accepts every request, as before.
+    """
+    raw = os.environ.get("MCP_AUTH_TOKENS", "")
+    tokens = [t.strip() for t in raw.split(",") if t.strip()]
+    if not tokens:
+        return None
+    return StaticTokenVerifier(
+        tokens={t: {"client_id": f"client-{i}", "scopes": []} for i, t in enumerate(tokens, 1)}
+    )
+
+
+mcp = FastMCP("torrent-mcp", lifespan=lifespan, auth=_auth())
 
 
 def _torrent(ctx: Context) -> TorrentClient:

@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     # MCP Server
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8000
+    # Comma-separated bearer tokens. Empty: no authentication. Read directly
+    # from the environment in server.py; listed here for completeness.
+    mcp_auth_tokens: str = ""
 
     # Logging
     log_level: str = "INFO"

@@ -28,6 +28,7 @@ All configuration via environment variables:
 | `QBITTORRENT_PASSWORD` | `adminadmin` | qBittorrent password |
 | `MCP_HOST` | `127.0.0.1` | Server bind host |
 | `MCP_PORT` | `8000` | Server bind port |
+| `MCP_AUTH_TOKENS` | | Comma-separated bearer tokens. When set, every MCP request needs `Authorization: Bearer <token>`. Empty: no authentication |
 
 ## Run (Docker)
 
