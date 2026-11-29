@@ -1,18 +1,21 @@
 """FastMCP server setup and tool registration."""
 
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import structlog
 from fastmcp import Context, FastMCP
+from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
 from torrent_mcp.clients import TorrentClient
 from torrent_mcp.clients.prowlarr import ProwlarrClient
 from torrent_mcp.clients.qbittorrent import QBittorrentClient
 from torrent_mcp.clients.transmission import TransmissionClient
 from torrent_mcp.config import Settings
+from torrent_mcp.models.search import IndexerListResponse, SearchResponse
 from torrent_mcp.tools import manage, search
 
 log = structlog.get_logger()
@@ -86,7 +89,23 @@ async def lifespan(server: FastMCP) -> AsyncIterator[dict[str, Any]]:
         log.info("server shutting down")
 
 
-mcp = FastMCP("torrent-mcp", lifespan=lifespan)
+def _auth() -> StaticTokenVerifier | None:
+    """Bearer-token check from MCP_AUTH_TOKENS (comma-separated), or None.
+
+    Read from the environment at import time, because FastMCP needs the
+    verifier when the server object is created. Without tokens the server
+    accepts every request, as before.
+    """
+    raw = os.environ.get("MCP_AUTH_TOKENS", "")
+    tokens = [t.strip() for t in raw.split(",") if t.strip()]
+    if not tokens:
+        return None
+    return StaticTokenVerifier(
+        tokens={t: {"client_id": f"client-{i}", "scopes": []} for i, t in enumerate(tokens, 1)}
+    )
+
+
+mcp = FastMCP("torrent-mcp", lifespan=lifespan, auth=_auth())
 
 
 def _torrent(ctx: Context) -> TorrentClient:
@@ -112,24 +131,68 @@ async def search_torrents(
     query: str,
     ctx: Context,
     limit: int = 15,
-) -> str:
-    """Search for torrents across all configured Prowlarr indexers.
+    indexer_ids: list[int] | None = None,
+    categories: list[int] | None = None,
+    min_seeders: int = 0,
+    min_size: int | None = None,
+    max_size: int | None = None,
+    sort_by: Literal["seeders", "size", "date", "leechers"] = "seeders",
+    descending: bool = True,
+    deduplicate: bool = True,
+) -> SearchResponse:
+    """Search torrent indexers through Prowlarr. Returns structured results.
 
-    Results are sorted by most active (seeders) first. Each result
-    includes a 5-character ID (e.g. a3f2c) to use with add_torrent.
+    Searches all enabled BitTorrent indexers unless indexer_ids is given.
+    Usenet results are never returned. Filters, deduplication and sorting
+    happen before the limit. Default: the 15 results with the most seeders.
+
+    Each result has an `id` (12 hex characters) to pass to add_torrent. IDs
+    stay valid for 24 hours. Results with the same info hash from several
+    indexers are merged; the other copies are in `alternative_indexers`, and
+    their IDs also work with add_torrent.
+
+    `matched_before_limit` counts only what the indexers returned to Prowlarr
+    (up to 100 per indexer), not every torrent that exists. Read `warnings`.
 
     Args:
-        query: Search terms to look for
-        limit: Maximum number of results to return (default: 15)
+        query: Search terms
+        limit: Maximum number of results to return, 1-100 (default: 15)
+        indexer_ids: Prowlarr indexer IDs to search (see list_indexers).
+            Omit to search all enabled torrent indexers.
+        categories: Newznab category IDs, e.g. 2000 movies, 5000 TV,
+            3000 audio, 7000 books (see list_indexers). A parent ID also
+            matches its subcategories.
+        min_seeders: Only results with at least this many seeders
+        min_size: Minimum size in bytes. Results of unknown size are excluded.
+        max_size: Maximum size in bytes. Results of unknown size are excluded.
+        sort_by: seeders, size, date (publication date) or leechers
+        descending: Largest/newest first (default: true)
+        deduplicate: Merge results with the same info hash (default: true)
     """
     return await search.search_torrents(
-        _prowlarr(ctx), query, limit=limit
+        _prowlarr(ctx),
+        query,
+        limit=limit,
+        indexer_ids=indexer_ids,
+        categories=categories,
+        min_seeders=min_seeders,
+        min_size=min_size,
+        max_size=max_size,
+        sort_by=sort_by,
+        descending=descending,
+        deduplicate=deduplicate,
     )
 
 
 @mcp.tool()
-async def list_indexers(ctx: Context) -> str:
-    """List all configured and active Prowlarr indexers."""
+async def list_indexers(ctx: Context) -> IndexerListResponse:
+    """List the indexers configured in Prowlarr.
+
+    For each indexer: ID, name, description, protocol (torrent or usenet),
+    enabled state, privacy (public, semiPrivate, private), supported
+    categories, search capabilities and health. Use the IDs and categories
+    with search_torrents. Only enabled torrent indexers can be searched.
+    """
     return await search.list_indexers(_prowlarr(ctx))
 
 
@@ -165,11 +228,12 @@ async def add_torrent(
 ) -> str:
     """Add a torrent from search results.
 
-    Use the 5-character ID from search_torrents results (e.g. "a3f2c").
-    Also accepts magnet links directly.
+    Use the `id` from search_torrents results (12 hex characters, e.g.
+    "3fa2c91b07de"), or an ID from a result's alternative_indexers. Also
+    accepts magnet links and direct http(s) .torrent URLs.
 
     Args:
-        torrent_id: The 5-char ID from search results, or a magnet link
+        torrent_id: Result ID from search_torrents, a magnet link, or a URL
         download_dir: Optional override for download directory
         paused: Add in paused state (default: false)
     """

@@ -402,3 +402,81 @@ async def test_get_session_stats(
     assert result.download_dir == "/downloads"
     assert result.cumulative_stats.downloaded_bytes == 21474836480
     assert result.cumulative_stats.uploaded_bytes == 10737418240
+
+
+# --- qBittorrent 5.x compatibility ---
+
+
+async def test_login_v5_no_content(mock_transport: MockTransport) -> None:
+    """qBittorrent 5.x answers a successful login with 204 and an empty body."""
+    mock_transport.add_response(httpx.Response(204))
+    mock_transport.add_response(httpx.Response(200, json=[]))
+    http = httpx.AsyncClient(transport=mock_transport, base_url="http://localhost:8080")
+    client = QBittorrentClient(http, "admin", "pw")
+
+    assert await client.list_torrents() == []
+
+
+async def test_login_v5_bad_credentials(mock_transport: MockTransport) -> None:
+    mock_transport.add_response(httpx.Response(200, text="Fails."))
+    http = httpx.AsyncClient(transport=mock_transport, base_url="http://localhost:8080")
+    client = QBittorrentClient(http, "admin", "wrong")
+
+    with pytest.raises(QBittorrentError, match="invalid credentials"):
+        await client.list_torrents()
+
+
+async def test_add_torrent_v5_json_response(
+    mock_transport: MockTransport, qbittorrent_client: QBittorrentClient
+) -> None:
+    info_hash = "abc123def456abc123def456abc123def456abcd"
+    magnet = f"magnet:?xt=urn:btih:{info_hash}&dn=New.Torrent"
+
+    mock_transport.add_response(make_qb_login_response())
+    mock_transport.add_response(httpx.Response(200, json=[]))
+    body = {
+        "success_count": 0,
+        "failure_count": 0,
+        "pending_count": 1,
+        "added_torrent_ids": [],
+    }
+    mock_transport.add_response(httpx.Response(202, json=body))
+    added = {**SAMPLE_QB_TORRENT, "name": "New.Torrent", "hash": info_hash}
+    mock_transport.add_response(httpx.Response(200, json=[added]))
+
+    result = await qbittorrent_client.add_torrent(magnet, paused=True)
+    assert result.name == "New.Torrent"
+
+    form = mock_transport.requests[2].content.decode()
+    assert "stopped=true" in form  # qBittorrent 5.x
+    assert "paused=true" in form  # qBittorrent 4.x
+
+
+async def test_add_torrent_v5_file_upload_uses_returned_id(
+    mock_transport: MockTransport, qbittorrent_client: QBittorrentClient
+) -> None:
+    info_hash = "abc123def456abc123def456abc123def456abcd"
+    mock_transport.add_response(make_qb_login_response())
+    body = {
+        "success_count": 1,
+        "failure_count": 0,
+        "pending_count": 0,
+        "added_torrent_ids": [info_hash],
+    }
+    mock_transport.add_response(httpx.Response(200, json=body))
+    added = {**SAMPLE_QB_TORRENT, "name": "From.File", "hash": info_hash}
+    mock_transport.add_response(httpx.Response(200, json=[added]))
+
+    result = await qbittorrent_client.add_torrent("", torrent_data=b"d4:infod...e")
+    assert result.name == "From.File"
+    assert result.hash_string == info_hash
+
+
+async def test_add_torrent_v5_conflict(
+    mock_transport: MockTransport, qbittorrent_client: QBittorrentClient
+) -> None:
+    mock_transport.add_response(make_qb_login_response())
+    mock_transport.add_response(httpx.Response(409))
+
+    with pytest.raises(QBittorrentError, match="rejected"):
+        await qbittorrent_client.add_torrent("", torrent_data=b"x")
