@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     # Comma-separated bearer tokens. Empty: no authentication. Read directly
     # from the environment in server.py; listed here for completeness.
     mcp_auth_tokens: str = ""
+    # False: remove_torrent never deletes downloaded files (delete_data ignored).
+    allow_delete_data: bool = True
 
     # Logging
     log_level: str = "INFO"
