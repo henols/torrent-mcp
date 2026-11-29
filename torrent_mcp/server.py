@@ -274,13 +274,21 @@ async def remove_torrent(
 ) -> str:
     """Remove a torrent.
 
+    The server can be set to never delete files (ALLOW_DELETE_DATA=false).
+    Then delete_data is ignored, the files stay, and the reply says so.
+
     Args:
         id_or_hash: Torrent ID (integer) or hash string
         delete_data: Also delete downloaded files (default: false)
     """
-    return await manage.remove_torrent(
-        _torrent(ctx), id_or_hash, delete_data=delete_data
+    settings: Settings = ctx.lifespan_context["settings"]
+    ignored = delete_data and not settings.allow_delete_data
+    result = await manage.remove_torrent(
+        _torrent(ctx), id_or_hash, delete_data=delete_data and settings.allow_delete_data
     )
+    if ignored:
+        result += "\nThis server does not delete files, so delete_data was ignored."
+    return result
 
 
 @mcp.tool()
