@@ -85,6 +85,40 @@ def _parse_magnet_hash(url: str) -> str | None:
     return match.group(1).lower()
 
 
+def _paused_params(paused: bool) -> dict[str, str]:
+    """Add-torrent form fields for the paused state.
+
+    qBittorrent 4.x reads "paused"; 5.x renamed it to "stopped" and ignores
+    "paused". Each version ignores the field it does not know.
+    """
+    value = "true" if paused else "false"
+    return {"paused": value, "stopped": value}
+
+
+def _check_add_response(response: httpx.Response) -> list[str]:
+    """Check a torrents/add response and return the added torrent hashes.
+
+    qBittorrent 4.x answers 200 "Ok." or "Fails.". 5.x answers 200 or 202 with
+    JSON counts and IDs, and 409 when no torrent could be added.
+    """
+    if response.status_code == 409:
+        raise QBittorrentError("Failed to add torrent: qBittorrent rejected it")
+    if response.status_code not in (200, 202):
+        raise QBittorrentError(f"Failed to add torrent: HTTP {response.status_code}")
+    if response.text == "Ok.":
+        return []
+    try:
+        body = response.json()
+    except ValueError:
+        raise QBittorrentError(f"Failed to add torrent: {response.text[:200]}") from None
+    if not isinstance(body, dict):
+        raise QBittorrentError("Failed to add torrent: unexpected response")
+    if not body.get("success_count") and not body.get("pending_count"):
+        raise QBittorrentError("Failed to add torrent: qBittorrent rejected it")
+    ids = body.get("added_torrent_ids")
+    return [str(i).lower() for i in ids] if isinstance(ids, list) else []
+
+
 class QBittorrentClient:
     """Async client for qBittorrent's Web API v2."""
 
@@ -114,8 +148,12 @@ class QBittorrentClient:
         if response.status_code == 403:
             raise QBittorrentError("IP address has been banned")
 
-        body = response.text
-        if body != "Ok.":
+        # qBittorrent 4.x answers 200 "Ok."; 5.x answers 204 with an empty body.
+        # Both answer 200 "Fails." for bad credentials.
+        ok = response.status_code == 204 or (
+            response.status_code == 200 and response.text == "Ok."
+        )
+        if not ok:
             raise QBittorrentError("Login failed: invalid credentials")
 
         self._authenticated = True
@@ -254,7 +292,7 @@ class QBittorrentClient:
         if torrent_data:
             # Upload raw .torrent file content
             files = {"torrents": ("torrent.torrent", torrent_data, "application/x-bittorrent")}
-            data: dict[str, str] = {"paused": "true" if paused else "false"}
+            data: dict[str, str] = _paused_params(paused)
             if download_dir:
                 data["savepath"] = download_dir
             response = await self._request(
@@ -262,19 +300,17 @@ class QBittorrentClient:
             )
         else:
             # Pass URL or magnet directly
-            form_data: dict[str, str] = {
-                "urls": url,
-                "paused": "true" if paused else "false",
-            }
+            form_data: dict[str, str] = {"urls": url, **_paused_params(paused)}
             if download_dir:
                 form_data["savepath"] = download_dir
             response = await self._request(
                 "POST", "/api/v2/torrents/add", data=form_data
             )
-        if response.text != "Ok.":
-            raise QBittorrentError(f"Failed to add torrent: {response.text}")
+        added_ids = _check_add_response(response)
+        if not info_hash and added_ids:
+            info_hash = added_ids[0]
 
-        log.info("torrent added", url=url)
+        log.info("torrent added", hash=info_hash)
 
         # Fetch the newly added torrent info
         if info_hash:

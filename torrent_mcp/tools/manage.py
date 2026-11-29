@@ -166,25 +166,29 @@ async def add_torrent(
     """Add a torrent using a search result ID, magnet link, or URL.
 
     Args:
-        torrent_id: 5-char hash ID from search results, magnet link, or URL
+        torrent_id: Result ID from search results, magnet link, or http(s) URL
         download_dir: Optional override for download directory
         paused: Add in paused state (default: false)
         http_client: HTTP client for downloading .torrent files from URLs
     """
-    from torrent_mcp.tools.search import _cache_get
+    from torrent_mcp.tools.search import _cache_lookup
 
-    # Resolve hash ID to download URL
+    torrent_id = torrent_id.strip()
+
+    # Resolve a search result ID to its download URL
     url: str
     if torrent_id.startswith("magnet:"):
         url = torrent_id
     else:
-        cached = _cache_get(torrent_id)
+        cached, status = _cache_lookup(torrent_id)
         if cached is not None:
             url = cached.download_url
-        elif len(torrent_id) == 5:
-            return "Search result not found. Run search_torrents first."
-        else:
+        elif status == "expired":
+            return "Search result has expired. Run search_torrents again."
+        elif torrent_id.startswith(("http://", "https://")):
             url = torrent_id
+        else:
+            return "Search result not found. Run search_torrents first."
 
     torrent_data: bytes | None = None
     magnet_url: str = url
@@ -195,14 +199,17 @@ async def add_torrent(
             if isinstance(result, str):
                 # Got a magnet URI from redirect
                 magnet_url = result
-                log.info("resolved magnet URI", url=url[:80])
+                log.info("resolved magnet URI")
             else:
                 torrent_data = result
-                log.info("downloaded torrent file", url=url[:80], size=len(torrent_data))
+                log.info("downloaded torrent file", size=len(torrent_data))
         except httpx.HTTPStatusError as exc:
             return f"Failed to download torrent file: HTTP {exc.response.status_code}"
         except httpx.ConnectError:
-            return f"Failed to download torrent file: cannot connect to {url[:80]}"
+            # The URL can contain an API key or passkey, so only the host is shown.
+            return f"Failed to download torrent file: cannot connect to {httpx.URL(url).host}"
+        except httpx.TimeoutException:
+            return "Failed to download torrent file: timeout"
 
     info = await client.add_torrent(
         magnet_url, download_dir=download_dir, paused=paused, torrent_data=torrent_data
